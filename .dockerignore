@@ -1,0 +1,8 @@
+pbp_json/
+pbp_csv/
+*.csv
+*.ipynb
+__pycache__/
+.git/
+.DS_Store
+data/

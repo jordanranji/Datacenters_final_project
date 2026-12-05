@@ -1,0 +1,223 @@
+// game.proto — skeleton schemas for the live-game anomaly pipeline.
+// Rules for editing safely as the design changes:
+//   * Never reuse or renumber a field tag; delete with `reserved N;` instead.
+//   * Adding new fields is always backward compatible (old readers ignore them).
+//   * Proto3 has no "required"; `optional` lets you tell "0" apart from "not set".
+
+syntax = "proto3";
+
+package hoops.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// ───────────────────────── Shared building blocks ─────────────────────────
+
+enum GameStatus {
+  GAME_STATUS_UNSPECIFIED = 0;
+  SCHEDULED = 1;
+  IN_PROGRESS = 2;
+  HALFTIME = 3;
+  FINAL = 4;
+  POSTPONED = 5;
+}
+
+// One snapshot of the betting market. Used for opening, live, and closing lines.
+message Odds {
+  string sportsbook = 1;                     // which book (lines differ by book)
+  google.protobuf.Timestamp as_of = 2;       // needed to know if a line is stale
+  optional int32 home_moneyline = 3;         // American odds, e.g. -150
+  optional int32 away_moneyline = 4;
+  optional float spread_home = 5;            // e.g. -4.5 (home favored by 4.5)
+  optional int32 spread_home_price = 6;      // juice, e.g. -110
+  optional int32 spread_away_price = 7;
+  optional float total = 8;                  // over/under line
+  optional int32 over_price = 9;
+  optional int32 under_price = 10;
+}
+
+message TeamRef {
+  string team_id = 1;
+  string name = 2;
+}
+
+// ───────────────────────── 1) Static pre-game data ─────────────────────────
+// Written once before tip-off (refresh only if injuries/lines change).
+// Scheduler reads `start_time` to know when to begin pulling play-by-play.
+
+message TeamSeasonProfile {
+  TeamRef team = 1;
+  // Season-level ratings — swap these as you finalize features.
+  optional float adj_offense = 2;            // KenPom AdjO
+  optional float adj_defense = 3;            // KenPom AdjD
+  optional float adj_tempo = 4;              // KenPom AdjT
+  optional float adj_efficiency_margin = 5;
+  optional int32 kenpom_rank = 6;
+  optional float three_pt_rate = 7;
+  optional float turnover_rate = 8;
+  optional float off_rebound_rate = 9;
+  optional float free_throw_rate = 10;
+  int32 wins = 11;
+  int32 losses = 12;
+  optional int32 days_rest = 13;
+  repeated string injured_player_ids = 14;
+  map<string, PlayerSeasonProfile> players = 15; // key is player id
+  // Live-signal baselines (baselines.py, rebuilt nightly from finished games)
+  int32 games_played = 16;
+  optional float paint_share = 17;           // non-rim paint FGA / all FGA (PAINT signal norm)
+  optional float paint_fg_pct = 18;
+  optional float fg2_pct = 19;               // expected % for points-over-expected
+  optional float fg3_pct = 20;
+  optional float ft_pct = 21;
+  map<string, float> extra_features = 50;    // scratch space for experiments
+}
+
+message PlayerSeasonProfile {
+  string player_id = 1;
+  string name = 2;
+  optional float minutes_per_game = 3;
+  optional float points_per_game = 4;
+  optional float usage_rate = 5;
+  optional float offensive_rating = 6;
+  // Live-signal baselines: play-impact model, spread points per game (HOT signal norm)
+  string team_id = 7;
+  int32 games = 8;
+  optional float impact_per_game = 9;
+  optional float impact_sd = 10;
+  map<string, float> extra_features = 50;
+}
+
+// Opponent-specific expectations (this team vs. this opponent).
+message MatchupProjection {
+  optional float proj_home_score = 1;
+  optional float proj_away_score = 2;
+  optional float proj_possessions = 3;
+  optional float home_win_prob = 4;
+  map<string, float> extra_features = 50;    // e.g. pace mismatch, size edge
+}
+
+message PreGame {
+  string game_id = 1;                        // primary key across ALL messages
+  google.protobuf.Timestamp start_time = 2;
+  string season = 3;                         // e.g. "2026-27"
+  bool neutral_site = 4;
+  TeamSeasonProfile home = 5;
+  TeamSeasonProfile away = 6;
+  MatchupProjection projection = 7;
+  Odds opening_odds = 8;
+  google.protobuf.Timestamp baselines_as_of = 9;  // when the season baselines were snapshotted
+  map<string, float> extra_features = 50;    // league averages (league_fg2_pct, ...)
+  int32 schema_version = 100;
+}
+
+// ───────────────────────── 2) Fluid game state ─────────────────────────
+// The object cached in Redis per game; rewritten after each play under lock.
+
+message PlayerLiveStats {
+  string player_id = 1;
+  string team_id = 2;
+  bool on_court = 3;
+  float minutes = 4;
+  int32 points = 5;
+  int32 fgm = 6;
+  int32 fga = 7;
+  int32 tpm = 8;
+  int32 tpa = 9;
+  int32 ftm = 10;
+  int32 fta = 11;
+  int32 rebounds = 12;
+  int32 orebounds = 13;
+  int32 drebounds = 14;
+  int32 assists = 15;
+  int32 turnovers = 16;
+  int32 steals = 17;
+  int32 blocks = 18;
+  int32 fouls = 19;
+  int32 plus_minus = 20;
+  // Performance vs. expectation (for regression signals).
+  optional float expected_points_to_date = 21;
+  optional float points_over_expected = 22;  // + = hot, likely to regress
+  map<string, float> extra_features = 50;
+}
+
+message TeamLiveState {
+  TeamRef team = 1;
+  int32 score = 2;
+  int32 team_fouls_this_half = 3;            // drives bonus / free throws
+  bool in_bonus = 4;
+  int32 timeouts_remaining = 5;
+  float shooting_pct_over_expected = 6;      // team-level regression signal
+  map<string, float> extra_features = 50;
+}
+
+message GameState {
+  string game_id = 1;
+  int64 last_sequence = 2;                   // last play applied (dedupe/ordering)
+  GameStatus status = 3;
+  int32 period = 4;                          // 1–2 halves, 3+ = OT
+  float seconds_remaining_period = 5;
+  float seconds_remaining_game = 6;
+  string possession_team_id = 7;
+  TeamLiveState home = 8;
+  TeamLiveState away = 9;
+  map<string, PlayerLiveStats> players = 10; // key is player_id
+  Odds live_odds = 11;
+  optional float model_home_win_prob = 12;   // your model's current estimate
+  optional float momentum_score = 13;        // e.g. recent run, define later
+  google.protobuf.Timestamp updated_at = 14;
+  int32 schema_version = 100;
+}
+
+// ───────────────────────── 3) Play-by-play event ─────────────────────────
+// One per play; this is the Kafka message.
+
+enum PlayType {
+  PLAY_TYPE_UNSPECIFIED = 0;
+  MADE_TWO = 1;
+  MISSED_TWO = 2;
+  MADE_THREE = 3;
+  MISSED_THREE = 4;
+  FREE_THROW_MADE = 5;
+  FREE_THROW_MISSED = 6;
+  REBOUND_OFFENSIVE = 7;
+  REBOUND_DEFENSIVE = 8;
+  TURNOVER = 9;
+  STEAL = 10;
+  BLOCK = 11;
+  FOUL = 12;
+  TIMEOUT = 13;
+  SUBSTITUTION = 14;
+  JUMP_BALL = 15;
+  PERIOD_START = 16;
+  PERIOD_END = 17;
+}
+
+message Play {
+  string game_id = 1;
+  int64 sequence = 2;                        // strictly increasing per game
+  PlayType type = 3;
+  int32 period = 4;
+  float seconds_remaining_period = 5;
+  string team_id = 6;
+  string primary_player_id = 7;              // shooter / fouler / etc.
+  optional string secondary_player_id = 8;   // assister / fouled / blocker
+  int32 points = 9;                          // 0–3
+  optional float shot_distance_ft = 10;
+  optional bool is_three = 11;
+  int32 home_score_after = 12;               // lets you validate vs. GameState
+  int32 away_score_after = 13;
+  string raw_description = 14;               // original scraped text, for debugging
+  google.protobuf.Timestamp wall_clock = 15; // real-world time (latency checks)
+  int32 schema_version = 100;
+}
+
+// ───────────────────────── 4) Model output → IFTTT (suggested) ─────────────
+
+message AnomalyAlert {
+  string game_id = 1;
+  int64 trigger_sequence = 2;                // which play caused it
+  float model_win_prob_delta = 3;
+  float market_implied_prob_delta = 4;
+  float edge = 5;                            // model move minus market move
+  string message = 6;                        // text pushed to the phone
+  google.protobuf.Timestamp created_at = 7;
+}
